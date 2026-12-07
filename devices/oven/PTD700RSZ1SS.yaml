@@ -57,8 +57,8 @@
 #   the oven control, and are not on the bus.
 #
 # Settings and the rest
-# - The cavity light has two levels, Off and High. A write of 2 (Dim on the PTD700RSN4SS) is acknowledged and
-#   does nothing.
+# - The cavity light has two levels, off and on, so it is a switch here. A write of 2 (Dim on the PTD700RSN4SS)
+#   is acknowledged and does nothing.
 # - All nine settings below were written from here and followed by the cloud integration: temperature unit,
 #   clock format, end tone, sound level, both temperature offsets, 12-hour shutoff, convection conversion and
 #   sabbath mode.
@@ -673,24 +673,6 @@ select:
     icon: mdi:stove
     options: ["Bake"]   # the lower cavity accepts only Bake remotely (proven at the oven; matches the SmartHQ app)
     initial_option: Bake
-  - platform: gea
-    gea_id: gea_hub
-    name: Upper Light
-    erd: 0x5111
-    decode: uint8
-    icon: mdi:lightbulb
-    options:
-      0x00: "Off"
-      0x01: High
-  - platform: gea
-    gea_id: gea_hub
-    name: Lower Light
-    erd: 0x5211
-    decode: uint8
-    icon: mdi:lightbulb
-    options:
-      0x00: "Off"
-      0x01: High
 
 number:
   - platform: gea
@@ -783,6 +765,16 @@ number:
     icon: mdi:timer-outline
 
 switch:
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Light   # this oven's light has two levels only (0 = off, 1 = on)
+    erd: 0x5111
+    icon: mdi:lightbulb
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Light
+    erd: 0x5211
+    icon: mdi:lightbulb
   - platform: gea
     gea_id: gea_hub
     name: 12-Hour Shutoff
