@@ -1,0 +1,887 @@
+# ESPHome config for a GE Profile double wall oven via GEA3 — read AND write
+# Appliance: GE Profile PTD700RSZ1SS (30" double electric wall oven, two cavities on one control board,
+#   Android touch display). Successor to the PTD700RSN4SS; see PTD700RSN4SS.yaml for that one (GEA2).
+# Hardware: FirstBuild "GE Appliances Home Assistant Adapter" (Seeed XIAO ESP32-C3 on a carrier that routes the
+#   appliance jack's serial lines to the board and powers it from the jack)
+# Framework: ESP-IDF
+# Baud rate: 230400 (GEA3)
+# TX = GPIO21, RX = GPIO20
+#
+# Everything below was checked on one oven against its glass panel, the SmartHQ app and the ge_home cloud
+# integration at the same time. Findings worth not rediscovering:
+#
+# Bus
+# - Same model family, different bus. The PTD700RSN4SS is GEA2; this PTD700RSZ1SS is GEA3. The same adapter
+#   serves both: its carrier routes the jack to both pin pairs, so the change is the uart pins, the baud rate
+#   and `protocol:`. Pointed at this oven in GEA2 mode, the hub sees a steady stream of bytes it cannot frame
+#   and not one valid packet.
+# - Pin the destination address. The bus is multi-node (sources 0x5D, 0xC0, 0xC1 and 0xFE seen) and auto-detect
+#   lands on whichever node talks first. Reads are answered through any of them; writes must go to the oven
+#   control at 0xC0.
+# - Upper oven 0x51xx, lower oven 0x52xx, shared 0x00xx / 0x50xx.
+#
+# What the oven will start remotely
+# - 0x510B / 0x520B "Available Cook Modes" (plus 0x5113 / 0x5213 for codes above 79) is a bitmap of base cook
+#   modes: reverse the bytes, then bit N set means mode code N is offered. Here: upper = Bake, Convection Bake,
+#   Convection Bake Multi, Convection Roast, Air Fry (158), both broils, Proof, Warm, Convection Broil, Self
+#   Clean, Steam Clean; lower = the same without any convection mode.
+# - Proven by pressing Start: the upper cavity starts Bake, Convection Bake, Conv. Multi-Bake, Convection Roast
+#   and Air Fry. The lower cavity starts Bake and silently ignores the three convection modes, which is exactly
+#   what its bitmap says. The mode lists below follow the SmartHQ app, which offers only those.
+# - A Start HEATS THE OVEN. Try it with an empty cavity.
+# - Air Fry does not preheat; its state code is 0x5A.
+# - Self Clean turns Remote Enabled off on BOTH cavities while it runs.
+#
+# Cook block 0x5x00 (13 bytes), as GE's public ERD definitions describe it:
+#   [0] mode, [1-2] setpoint F, [3] cook hours, [4] cook minutes, [5-6] probe target F,
+#   [7] delay hours, [8] delay minutes, [9-10] two-temp setpoint, [11] two-temp hours, [12] two-temp minutes.
+# - Probe target WORKS from the block: mode = base + 1 (e.g. 2 = Bake Probe) with the target in [5-6]. The oven
+#   reported the probe cook and shut itself off when the probe reached the target. After the cook ends the
+#   probe temperature ERD stays latched at the target.
+# - Cook time does NOT work from the block on this oven: a time in [3][4] shows in Cook Time Remaining for
+#   about a second and is then discarded. The timer lives in a request/status pair instead:
+#     0x5x1C Cook Time Add Or Subtract Request = [request id][0][int16 amount, big endian], amount in SECONDS
+#     0x5x1D Status = the request id the oven last accepted
+#     0x5x1E Cook Time Total Duration, in seconds
+#     0x5x1A / 0x5x1B Do Not Stop Cook Mode On Timer Expiration (request / status): 1 = the cook carries on
+#       when the timer ends, 0 = the oven turns itself off. A fresh cook starts at 1.
+#   The oven ignores a request whose id equals the last one it accepted, so the Start button here sends
+#   (0x5x1D + 1). Start, then 2 s later write 0x5x1A = 0 and the add request: the timer holds, counts during
+#   preheat, and the oven turns itself off at the end. One request tops out at 32767 s (546 min).
+# - Delayed start does NOT exist on this oven, whatever the bus says. Writing mode 3 (Bake Delay Start) with
+#   [7][8] set makes the control report state "Delayed Start" and count down 0x5102 (it appears to read [7][8] as a time
+#   of day), while the oven preheats at once. The glass and the owner's manual offer no delayed start either.
+#   If you want one, start the cook from Home Assistant on a schedule.
+# - Cook Time Remaining (0x5x04) is in MINUTES. Elapsed Cook Time (0x5x08) reads 0xFFFF on an idle cavity.
+# - 0x5x05 "Display Timer" never moved: the kitchen timers on the glass belong to the Android display, not to
+#   the oven control, and are not on the bus.
+#
+# Settings and the rest
+# - The cavity light has two levels, off and on, so it is a switch here. A write of 2 (Dim on the PTD700RSN4SS)
+#   is acknowledged and does nothing.
+# - All nine settings below were written from here and followed by the cloud integration: temperature unit,
+#   clock format, end tone, sound level, both temperature offsets, 12-hour shutoff, convection conversion and
+#   sabbath mode.
+# - Control Locked (0x0004) follows the panel lock within a second, but with the opposite sense to GE's published
+#   enum: it reads 2 while the panel is locked and 1 while it is unlocked. The bitmask + `device_class: lock`
+#   below displays it correctly.
+# - The select entities publish their own value when written, so Home Assistant showing the new state is not
+#   proof the oven took it. The adapter log is ("Write ERD 0x.... OK").
+# - Remote Enable was off on both cavities out of the box and has to be turned on at the panel.
+# - The clock cannot be set from the bus. A write to 0x0005 (hour, minute, second) is accepted, but 0x5303
+#   "Time Of Day Synced With UI" is true: the display board owns the clock and writes its own time back.
+# - The board publishes more than 512 ERDs, which fills the hub's discovery list. Seen beyond the ones used
+#   here: 0x5120 / 0x5121 cook recipe status / request, 0x5790 / 0x5791 estimated minutes remaining per cavity,
+#   0x630B-0x630F voice features, 0x58B0 cooktop Bluetooth pairing.
+esphome:
+  name: ge-double-oven
+  friendly_name: GE Double Oven
+  comment: GE Profile PTD700RSZ1SS via the FirstBuild GEA adapter
+  project:
+    name: GE.PTD700RSZ1SS
+    version: "1.0.0"
+esp32:
+  board: seeed_xiao_esp32c3
+  framework:
+    type: esp-idf
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  ap:
+    ssid: "ge-double-oven fallback"
+    password: !secret ap_password
+  on_connect:
+    - output.turn_on: led_wifi
+  on_disconnect:
+    - output.turn_off: led_wifi
+captive_portal:
+logger:
+  level: DEBUG
+api:
+  encryption:
+    key: !secret api_key
+  on_client_connected:
+    - output.turn_on: led_ha
+    - lambda: 'id(gea_hub).log_address();'
+  on_client_disconnected:
+    - output.turn_off: led_ha
+ota:
+  - platform: esphome
+    password: !secret ota_password
+external_components:
+  - source:
+      type: local
+      path: ../../components
+    components: [gea]
+status_led:
+  pin:
+    number: GPIO2
+    ignore_strapping_warning: true  # pin fixed by the adapter board
+output:
+  - platform: gpio
+    pin: GPIO3
+    id: led_ha
+  - platform: gpio
+    pin: GPIO4
+    id: led_wifi
+uart:
+  id: uart_gea
+  tx_pin: GPIO21
+  rx_pin: GPIO20
+  baud_rate: 230400
+gea:
+  id: gea_hub
+  uart_id: uart_gea
+  protocol: gea3
+  # Pinned on purpose. This bus has several nodes (0x5D, 0xC0, 0xC1 and 0xFE were seen) and auto-detect takes
+  # whichever talks first: 0x5D on one boot, 0xC1 on the next. Reads worked either way, writes did not.
+  dest_address: 0xC0
+  poll_interval: 500ms
+  erd_lookup: true
+
+globals:
+  - id: up_cook_pending  # minutes staged at Start, sent as an add request once the cook is running
+    type: uint16_t
+    initial_value: '0'
+  - id: lo_cook_pending
+    type: uint16_t
+    initial_value: '0'
+
+# ---- shared enums as YAML anchors ----
+.oven_state_options: &oven_state_options
+  0x00: "Off"
+  0x01: "Preheat"
+  0x02: "Preheat"
+  0x03: "Preheat"
+  0x04: "Preheat"
+  0x05: "Bake"
+  0x06: "Bake (Two Temp.)"
+  0x07: "Convection Bake"
+  0x08: "Convection Bake (Two Temp.)"
+  0x09: "Multi Bake"
+  0x0A: "Multi Bake"
+  0x0B: "Convection Roast"
+  0x0C: "Convection Roast (Two Temp.)"
+  0x0D: "Broil (Low)"
+  0x0E: "Broil (High)"
+  0x0F: "Convection Broil (High)"
+  0x10: "Convection Broil (Low)"
+  0x11: "Convection Broil (Crisp)"
+  0x12: "Keep Warm"
+  0x13: "Proof"
+  0x14: "Sabbath Mode"
+  0x15: "Self Clean"
+  0x16: "Self Clean"
+  0x17: "Self Clean"
+  0x18: "Self Clean"
+  0x19: "Steam Clean"
+  0x1A: "Steam Clean"
+  0x1B: "Delayed Start"
+  0x5A: "Air Fry"
+text_sensor:
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper State
+    erd: 0x5101
+    decode: uint8
+    icon: mdi:stove
+    options: *oven_state_options
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower State
+    erd: 0x5201
+    decode: uint8
+    icon: mdi:stove
+    options: *oven_state_options
+  - platform: gea
+    gea_id: gea_hub
+    name: Model
+    erd: 0x0001
+    decode: ascii
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Serial Number
+    erd: 0x0002
+    decode: ascii
+    entity_category: diagnostic
+  - platform: template
+    name: Bus Address
+    entity_category: diagnostic
+    icon: mdi:map-marker
+    update_interval: 60s
+    lambda: |-
+      if(!id(gea_hub).is_address_resolved()) return {"unresolved"};
+      char buf[8]; snprintf(buf, sizeof(buf), "0x%02X", id(gea_hub).get_dest_address());
+      return {std::string(buf)};
+
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Cook Mode
+    erd: 0x5100
+    byte_offset: 0
+    decode: uint8
+    icon: mdi:stove
+    options:
+      0x00: No Mode
+      0x01: Bake
+      0x02: Bake
+      0x03: Bake
+      0x04: Bake
+      0x05: Bake
+      0x06: Bake
+      0x07: Bake
+      0x08: Bake
+      0x09: Bake
+      0x0A: Bake (Sabbath)
+      0x0B: Broil Low
+      0x0C: Broil High
+      0x0D: Proof
+      0x0E: Proof
+      0x0F: Warm
+      0x10: Warm
+      0x11: Warm
+      0x12: Convection Bake
+      0x13: Convection Bake
+      0x14: Convection Bake
+      0x15: Convection Bake
+      0x16: Convection Bake
+      0x17: Convection Bake
+      0x18: Convection Bake
+      0x19: Convection Bake
+      0x1A: Convection Bake
+      0x1B: Conv. Multi-Bake
+      0x1C: Conv. Multi-Bake
+      0x1D: Conv. Multi-Bake
+      0x1E: Conv. Multi-Bake
+      0x1F: Conv. Multi-Bake
+      0x20: Conv. Multi-Bake
+      0x21: Conv. Multi-Bake
+      0x22: Conv. Multi-Bake
+      0x23: Conv. Multi-Bake
+      0x24: Convection Roast
+      0x25: Convection Roast
+      0x26: Convection Roast
+      0x27: Convection Roast
+      0x28: Convection Roast
+      0x29: Convection Roast
+      0x2A: Convection Roast
+      0x2B: Convection Roast
+      0x2C: Convection Roast
+      0x2D: Conv. Broil Low
+      0x2E: Conv. Broil High
+      0x2F: Conv. Broil Crisp
+      0x30: Conv. Broil Crisp
+      0x31: Custom Self Clean
+      0x32: Custom Self Clean
+      0x33: Steam Clean
+      0x34: Steam Clean
+      0x35: Dual Broil Low
+      0x36: Dual Broil High
+      0x38: Frozen Snacks
+      0x39: Frozen Snacks
+      0x3A: Frozen Pizza
+      0x3B: Frozen Pizza
+      0x3C: Baked Goods
+      0x3D: Frozen Snacks
+      0x3E: Frozen Snacks
+      0x3F: Frozen Pizza
+      0x40: Frozen Pizza
+      0x41: Baked Goods
+      0x5E: Vent Bake
+      0x9E: Air Fry
+      0x9F: Air Fry
+      0xA0: Air Fry
+      0xA1: Air Fry
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Cook Mode
+    erd: 0x5200
+    byte_offset: 0
+    decode: uint8
+    icon: mdi:stove
+    options:
+      0x00: No Mode
+      0x01: Bake
+      0x02: Bake
+      0x03: Bake
+      0x04: Bake
+      0x05: Bake
+      0x06: Bake
+      0x07: Bake
+      0x08: Bake
+      0x09: Bake
+      0x0A: Bake (Sabbath)
+      0x0B: Broil Low
+      0x0C: Broil High
+      0x0D: Proof
+      0x0E: Proof
+      0x0F: Warm
+      0x10: Warm
+      0x11: Warm
+      0x12: Convection Bake
+      0x13: Convection Bake
+      0x14: Convection Bake
+      0x15: Convection Bake
+      0x16: Convection Bake
+      0x17: Convection Bake
+      0x18: Convection Bake
+      0x19: Convection Bake
+      0x1A: Convection Bake
+      0x1B: Conv. Multi-Bake
+      0x1C: Conv. Multi-Bake
+      0x1D: Conv. Multi-Bake
+      0x1E: Conv. Multi-Bake
+      0x1F: Conv. Multi-Bake
+      0x20: Conv. Multi-Bake
+      0x21: Conv. Multi-Bake
+      0x22: Conv. Multi-Bake
+      0x23: Conv. Multi-Bake
+      0x24: Convection Roast
+      0x25: Convection Roast
+      0x26: Convection Roast
+      0x27: Convection Roast
+      0x28: Convection Roast
+      0x29: Convection Roast
+      0x2A: Convection Roast
+      0x2B: Convection Roast
+      0x2C: Convection Roast
+      0x2D: Conv. Broil Low
+      0x2E: Conv. Broil High
+      0x2F: Conv. Broil Crisp
+      0x30: Conv. Broil Crisp
+      0x31: Custom Self Clean
+      0x32: Custom Self Clean
+      0x33: Steam Clean
+      0x34: Steam Clean
+      0x35: Dual Broil Low
+      0x36: Dual Broil High
+      0x38: Frozen Snacks
+      0x39: Frozen Snacks
+      0x3A: Frozen Pizza
+      0x3B: Frozen Pizza
+      0x3C: Baked Goods
+      0x3D: Frozen Snacks
+      0x3E: Frozen Snacks
+      0x3F: Frozen Pizza
+      0x40: Frozen Pizza
+      0x41: Baked Goods
+      0x5E: Vent Bake
+      0x9E: Air Fry
+      0x9F: Air Fry
+      0xA0: Air Fry
+      0xA1: Air Fry
+
+sensor:
+  # Upper cavity
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Set Temperature   # the oven's live setpoint (0 when idle); the Setpoint number mirrors it while a cook runs
+    erd: 0x5100
+    byte_offset: 1
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+    icon: mdi:thermometer
+    entity_category: diagnostic
+    on_value:
+      - lambda: 'if (x > 0) id(up_temp).publish_state(x);'   # Setpoint row follows the oven while it runs
+  - platform: gea
+    gea_id: gea_hub
+    id: up_mode_raw
+    internal: true
+    erd: 0x5100
+    byte_offset: 0
+    decode: uint8
+    on_value:
+      - lambda: 'if (x > 0 && !std::isnan(id(up_pt_live).state)) id(up_probe).publish_state(id(up_pt_live).state);'
+  - platform: gea
+    gea_id: gea_hub
+    id: up_pt_live
+    internal: true
+    erd: 0x5100
+    byte_offset: 5
+    decode: uint16_be
+    on_value:
+      - lambda: 'if (id(up_mode_raw).state > 0) id(up_probe).publish_state(x);'   # Probe Target row follows the oven while it runs
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Set Temperature   # the oven's live setpoint (0 when idle); the Setpoint number mirrors it while a cook runs
+    erd: 0x5200
+    byte_offset: 1
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+    icon: mdi:thermometer
+    entity_category: diagnostic
+    on_value:
+      - lambda: 'if (x > 0) id(lo_temp).publish_state(x);'   # Setpoint row follows the oven while it runs
+  - platform: gea
+    gea_id: gea_hub
+    id: lo_mode_raw
+    internal: true
+    erd: 0x5200
+    byte_offset: 0
+    decode: uint8
+    on_value:
+      - lambda: 'if (x > 0 && !std::isnan(id(lo_pt_live).state)) id(lo_probe).publish_state(id(lo_pt_live).state);'
+  - platform: gea
+    gea_id: gea_hub
+    id: lo_pt_live
+    internal: true
+    erd: 0x5200
+    byte_offset: 5
+    decode: uint16_be
+    on_value:
+      - lambda: 'if (id(lo_mode_raw).state > 0) id(lo_probe).publish_state(x);'   # Probe Target row follows the oven while it runs
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Display Temperature
+    erd: 0x5109
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Raw Temperature
+    erd: 0x510D
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Probe Temperature
+    erd: 0x5103
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Cook Time Remaining
+    erd: 0x5104
+    decode: uint16_be
+    unit_of_measurement: min
+    device_class: duration
+    accuracy_decimals: 0
+    icon: mdi:timer-outline
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Cook Time Total   # the timer's full length as the oven holds it
+    erd: 0x511E
+    decode: uint32_be
+    unit_of_measurement: s
+    device_class: duration
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Cook Time Request Accepted   # 0x511D echoes the id of the last add/subtract request the oven took
+    id: up_req_ok
+    erd: 0x511D
+    decode: uint8
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Elapsed Cook Time   # unit presumed minutes (never seen nonzero); 0xFFFF = not applicable
+    erd: 0x5108
+    decode: uint16_be
+    unit_of_measurement: min
+    device_class: duration
+    accuracy_decimals: 0
+    icon: mdi:timer-play-outline
+    filters:
+      - lambda: 'return x >= 65535 ? NAN : x;'
+  # Lower cavity
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Display Temperature
+    erd: 0x5209
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Raw Temperature
+    erd: 0x520D
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Probe Temperature
+    erd: 0x5203
+    decode: uint16_be
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Cook Time Remaining
+    erd: 0x5204
+    decode: uint16_be
+    unit_of_measurement: min
+    device_class: duration
+    accuracy_decimals: 0
+    icon: mdi:timer-outline
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Cook Time Total   # the timer's full length as the oven holds it
+    erd: 0x521E
+    decode: uint32_be
+    unit_of_measurement: s
+    device_class: duration
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Cook Time Request Accepted   # 0x521D echoes the id of the last add/subtract request the oven took
+    id: lo_req_ok
+    erd: 0x521D
+    decode: uint8
+    accuracy_decimals: 0
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Elapsed Cook Time   # unit presumed minutes (never seen nonzero); 0xFFFF = not applicable
+    erd: 0x5208
+    decode: uint16_be
+    unit_of_measurement: min
+    device_class: duration
+    accuracy_decimals: 0
+    icon: mdi:timer-play-outline
+    filters:
+      - lambda: 'return x >= 65535 ? NAN : x;'
+
+binary_sensor:
+  - platform: template
+    name: Bus Connected
+    entity_category: diagnostic
+    device_class: connectivity
+    lambda: 'return id(gea_hub).is_bus_connected();'
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Probe Present
+    erd: 0x5107
+    bitmask: 0x01
+    icon: mdi:thermometer-probe
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Probe Present
+    erd: 0x5207
+    bitmask: 0x01
+    icon: mdi:thermometer-probe
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Remote Enabled
+    erd: 0x510A
+    bitmask: 0x01
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Stay On At Timer End   # 0x511B: on = the cook continues when the timer expires
+    erd: 0x511B
+    bitmask: 0x01
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Remote Enabled
+    erd: 0x520A
+    bitmask: 0x01
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Stay On At Timer End   # 0x521B: on = the cook continues when the timer expires
+    erd: 0x521B
+    bitmask: 0x01
+    entity_category: diagnostic
+  - platform: gea
+    gea_id: gea_hub
+    name: Control Locked
+    erd: 0x0004
+    bitmask: 0x01
+    device_class: lock
+    icon: mdi:lock
+
+select:
+  - platform: gea
+    gea_id: gea_hub
+    name: Temperature Unit
+    erd: 0x0007
+    decode: uint8
+    entity_category: config
+    options:
+      0x00: Fahrenheit
+      0x01: Celsius
+  - platform: gea
+    gea_id: gea_hub
+    name: Clock Format
+    erd: 0x0006
+    decode: uint8
+    entity_category: config
+    options:
+      0x00: 12 Hour
+      0x01: 24 Hour
+      0x02: No Display
+  - platform: gea
+    gea_id: gea_hub
+    name: End Tone
+    erd: 0x5001
+    decode: uint8
+    entity_category: config
+    options:
+      0x00: Single Beep
+      0x01: Repeated Beep
+  - platform: gea
+    gea_id: gea_hub
+    name: Sound Level
+    erd: 0x000A
+    decode: uint8
+    entity_category: config
+    options:
+      0x00: "Off"
+      0x01: Low
+      0x02: Standard
+      0x03: High
+  - platform: template
+    name: Upper Mode
+    id: up_mode
+    optimistic: true
+    icon: mdi:stove
+    options: ["Bake", "Convection Bake", "Conv. Multi-Bake", "Convection Roast", "Air Fry"]
+    initial_option: Bake
+  - platform: template
+    name: Lower Mode
+    id: lo_mode
+    optimistic: true
+    icon: mdi:stove
+    options: ["Bake"]   # the lower cavity accepts only Bake remotely (proven at the oven; matches the SmartHQ app)
+    initial_option: Bake
+
+number:
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Temp Offset
+    erd: 0x5106
+    decode: int8
+    min_value: -35
+    max_value: 35
+    step: 1
+    unit_of_measurement: "°F"
+    entity_category: config
+    icon: mdi:plus-minus-variant
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Temp Offset
+    erd: 0x5206
+    decode: int8
+    min_value: -35
+    max_value: 35
+    step: 1
+    unit_of_measurement: "°F"
+    entity_category: config
+    icon: mdi:plus-minus-variant
+  - platform: template
+    name: Upper Setpoint   # staged for Start when the oven is off; follows the live setpoint while it runs
+    id: up_temp
+    optimistic: true
+    mode: box
+    min_value: 170
+    max_value: 550
+    step: 5
+    initial_value: 350
+    unit_of_measurement: "°F"
+    icon: mdi:thermometer
+  - platform: template
+    name: Upper Probe Target   # EXPERIMENTAL write. 0 = no probe. Follows the oven's probe target while it runs
+    id: up_probe
+    optimistic: true
+    mode: box
+    min_value: 0
+    max_value: 200
+    step: 1
+    initial_value: 0
+    unit_of_measurement: "°F"
+    icon: mdi:thermometer-probe
+  - platform: template
+    name: Upper Cook Time   # minutes; sent as an add request 2 s after Start, oven turns off when it ends; 0 = none. Clears after Start
+    id: up_cook
+    optimistic: true
+    mode: box
+    min_value: 0
+    max_value: 540
+    step: 1
+    initial_value: 0
+    unit_of_measurement: min
+    icon: mdi:timer-outline
+  - platform: template
+    name: Lower Setpoint   # staged for Start when the oven is off; follows the live setpoint while it runs
+    id: lo_temp
+    optimistic: true
+    mode: box
+    min_value: 170
+    max_value: 550
+    step: 5
+    initial_value: 350
+    unit_of_measurement: "°F"
+    icon: mdi:thermometer
+  - platform: template
+    name: Lower Probe Target   # EXPERIMENTAL write. 0 = no probe. Follows the oven's probe target while it runs
+    id: lo_probe
+    optimistic: true
+    mode: box
+    min_value: 0
+    max_value: 200
+    step: 1
+    initial_value: 0
+    unit_of_measurement: "°F"
+    icon: mdi:thermometer-probe
+  - platform: template
+    name: Lower Cook Time   # minutes; sent as an add request 2 s after Start, oven turns off when it ends; 0 = none. Clears after Start
+    id: lo_cook
+    optimistic: true
+    mode: box
+    min_value: 0
+    max_value: 540
+    step: 1
+    initial_value: 0
+    unit_of_measurement: min
+    icon: mdi:timer-outline
+
+switch:
+  - platform: gea
+    gea_id: gea_hub
+    name: Upper Light   # this oven's light has two levels only (0 = off, 1 = on)
+    erd: 0x5111
+    icon: mdi:lightbulb
+  - platform: gea
+    gea_id: gea_hub
+    name: Lower Light
+    erd: 0x5211
+    icon: mdi:lightbulb
+  - platform: gea
+    gea_id: gea_hub
+    name: 12-Hour Shutoff
+    erd: 0x5000
+    entity_category: config
+    icon: mdi:timer-off
+  - platform: gea
+    gea_id: gea_hub
+    name: Convection Conversion
+    erd: 0x5003
+    entity_category: config
+    icon: mdi:autorenew
+  - platform: gea
+    gea_id: gea_hub
+    name: Sabbath Mode
+    erd: 0x0009
+    entity_category: config
+    icon: mdi:candelabra
+
+button:
+  - platform: template
+    name: Upper Start
+    icon: mdi:play
+    on_press:
+      - lambda: |-
+          auto idx = id(up_mode).active_index();
+          uint8_t code = 1;  // Bake
+          if (idx.has_value()) {
+            switch (*idx) {
+              case 1: code = 18; break;   // Convection Bake
+              case 2: code = 27; break;   // Conv. Multi-Bake
+              case 3: code = 36; break;   // Convection Roast
+              case 4: code = 158; break;  // Air Fry (upper only)
+            }
+          }
+          uint16_t t = (uint16_t)(id(up_temp).state);
+          uint16_t cook = (uint16_t)(id(up_cook).state);    // minutes, 0 = none
+          uint16_t probe = (uint16_t)(id(up_probe).state);  // F, 0 = none
+          std::vector<uint8_t> p(13, 0);
+          p[1] = (uint8_t)(t >> 8); p[2] = (uint8_t)(t & 0xFF);
+          if (code == 158) probe = 0;                                        // Air Fry has no probe variant
+          if (probe > 0) { p[5] = (uint8_t)(probe >> 8); p[6] = (uint8_t)(probe & 0xFF); }
+          if (probe > 0) code += 1;   // each mode family's "with probe" variant is base + 1 (seen on the bus, listed in 0x5x0B)
+          p[0] = code;
+          ESP_LOGI("oven", "Start 0x5100: mode=%u set=%u cook=%u probe=%u", code, t, cook, probe);
+          id(gea_hub).write_erd(0x5100, p);
+          id(up_cook_pending) = cook;
+          id(up_cook).publish_state(0);    // a stale timer must never ride along on the next Start
+      - if:
+          condition:
+            lambda: 'return id(up_cook_pending) > 0;'
+          then:
+            - delay: 2s
+            - lambda: 'id(gea_hub).write_erd(0x511A, std::vector<uint8_t>{0});'   # turn off when the timer ends
+            - delay: 300ms
+            - lambda: |-
+                uint16_t amt = id(up_cook_pending) * 60;   // the request is in SECONDS (proven: 20 sent, 0x511E read 20 s); i16, so 546 min at most
+                // The oven ignores a request whose id equals the last one it accepted (0x511D), so always send that id + 1.
+                uint8_t last = std::isnan(id(up_req_ok).state) ? 0 : (uint8_t) id(up_req_ok).state;
+                uint8_t rid = (uint8_t)(last + 1); if (rid == 0) rid = 1;
+                ESP_LOGI("oven", "Cook time add request 0x511C: id=%u amount=%u s", rid, amt);
+                id(gea_hub).write_erd(0x511C, std::vector<uint8_t>{rid, 0, (uint8_t)(amt >> 8), (uint8_t)(amt & 0xFF)});
+                id(up_cook_pending) = 0;
+  - platform: template
+    name: Upper Cancel
+    icon: mdi:stop
+    on_press:
+      - lambda: 'id(gea_hub).write_erd(0x5100, std::vector<uint8_t>(13, 0));'
+  - platform: template
+    name: Lower Start
+    icon: mdi:play
+    on_press:
+      - lambda: |-
+          uint8_t code = 1;  // Bake (the only mode the lower cavity starts remotely)
+          uint16_t t = (uint16_t)(id(lo_temp).state);
+          uint16_t cook = (uint16_t)(id(lo_cook).state);    // minutes, 0 = none
+          uint16_t probe = (uint16_t)(id(lo_probe).state);  // F, 0 = none
+          std::vector<uint8_t> p(13, 0);
+          p[1] = (uint8_t)(t >> 8); p[2] = (uint8_t)(t & 0xFF);
+          if (code == 158) probe = 0;                                        // Air Fry has no probe variant
+          if (probe > 0) { p[5] = (uint8_t)(probe >> 8); p[6] = (uint8_t)(probe & 0xFF); }
+          if (probe > 0) code += 1;   // each mode family's "with probe" variant is base + 1 (seen on the bus, listed in 0x5x0B)
+          p[0] = code;
+          ESP_LOGI("oven", "Start 0x5200: mode=%u set=%u cook=%u probe=%u", code, t, cook, probe);
+          id(gea_hub).write_erd(0x5200, p);
+          id(lo_cook_pending) = cook;
+          id(lo_cook).publish_state(0);    // a stale timer must never ride along on the next Start
+      - if:
+          condition:
+            lambda: 'return id(lo_cook_pending) > 0;'
+          then:
+            - delay: 2s
+            - lambda: 'id(gea_hub).write_erd(0x521A, std::vector<uint8_t>{0});'   # turn off when the timer ends
+            - delay: 300ms
+            - lambda: |-
+                uint16_t amt = id(lo_cook_pending) * 60;   // the request is in SECONDS (proven: 20 sent, 0x521E read 20 s); i16, so 546 min at most
+                // The oven ignores a request whose id equals the last one it accepted (0x521D), so always send that id + 1.
+                uint8_t last = std::isnan(id(lo_req_ok).state) ? 0 : (uint8_t) id(lo_req_ok).state;
+                uint8_t rid = (uint8_t)(last + 1); if (rid == 0) rid = 1;
+                ESP_LOGI("oven", "Cook time add request 0x521C: id=%u amount=%u s", rid, amt);
+                id(gea_hub).write_erd(0x521C, std::vector<uint8_t>{rid, 0, (uint8_t)(amt >> 8), (uint8_t)(amt & 0xFF)});
+                id(lo_cook_pending) = 0;
+  - platform: template
+    name: Lower Cancel
+    icon: mdi:stop
+    on_press:
+      - lambda: 'id(gea_hub).write_erd(0x5200, std::vector<uint8_t>(13, 0));'
+  - platform: restart
+    name: Restart
+    entity_category: diagnostic
