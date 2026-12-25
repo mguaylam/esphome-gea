@@ -1,0 +1,535 @@
+# ESPHome config for a GE Cafe French door refrigerator via GEA3
+# Appliance: GE Cafe CVE28DP3NID1 (four-door, convertible drawer, autofill pitcher)
+# Hardware: ESP32-S3-DevKitC-1 + Velleman VMA410 level shifter
+# Framework: ESP-IDF
+# Baud rate: 230400 (GEA3)
+# TX = GPIO5, RX = GPIO4
+#
+# Service jack (RJ45), only four contacts are fitted:
+#   1  about 12.5 V supply. Not used here. Keep it away from the ESP32.
+#   4  fridge TX (5 V logic)
+#   5  fridge RX (5 V logic, about 10k pull-up)
+#   8  ground
+# One MOSFET channel of the level shifter per direction. The VMA410's RXI/RXO
+# dividers are 10k/10k and leave no margin at 3.3 V, so they are not used.
+#
+# The built-in Wi-Fi module and the SmartHQ app keep working alongside this.
+#
+# Three boards publish: 0xC0 (main), 0x02 and 0x03. The hub only keeps its
+# subscription alive with dest_address, so the two uart.write frames below
+# subscribe and renew by broadcast.
+#
+# ERDs that are not in GE's public list, worked out on this fridge by changing
+# one setting at a time:
+#   0x1200  Fridge setpoint request, int8 F. Reads 7F when idle.
+#   0x1201  Fridge setpoint: minimum, maximum, current. int8 F each.
+#   0x1203  Freezer setpoint request, int8 F. Reads 7F when idle.
+#   0x1204  Freezer setpoint: minimum, maximum, current. int8 F each.
+#   0x1216  Ice maker request, 0/1. Reads FF when idle.
+#   0x1217  Ice maker, 0/1.
+#   0x1237  Byte 0: water filter % left. Bytes 2-3: probably days left.
+#   0x1253  Drawer request: mode, 00, int16 F x 100. Reads FF007FFF when idle.
+#   0x1254  Drawer: mode, 00, int16 F x 100.
+#           2 Soft Freeze 23, 3 Meat 29, 4 Beverages 33, 5 Snacks 37, 6 Wine 42.
+#           2 and 5 were tested; 3, 4 and 6 come from the preset table at
+#           0x1245-0x124E and the panel's list.
+#   0x102A  Defrost delay: start hour, end hour (060A is 6 am to 10 am), 0000 is
+#           off. Also writable. Shown read-only here.
+#   0x105C  Fridge temperature, int16 F x 100
+#   0x105D  Freezer temperature, int16 F x 100
+#   0x105E  Drawer temperature, int16 F x 100
+
+esphome:
+  name: ge-cafe-fridge
+  friendly_name: GE Cafe Refrigerator
+  project:
+    name: GE.CVE28DP3NID1
+    version: "1.0.0"
+  on_boot:
+    priority: -100
+    then:
+      # Subscribe all three boards. Sent twice in case the first is missed.
+      - delay: 5s
+      - uart.write: &subscribe_all
+          id: uart_gea
+          data: [0xE2, 0xFF, 0x0A, 0xBB, 0xA4, 0x01, 0x00, 0x17, 0xD3, 0xE3]
+      - delay: 10s
+      - uart.write: *subscribe_all
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+external_components:
+  - source:
+      type: local
+      path: ../../components
+    components: [gea]
+
+uart:
+  id: uart_gea
+  tx_pin: GPIO5
+  rx_pin: GPIO4
+  baud_rate: 230400
+  rx_buffer_size: 2048
+
+gea:
+  id: gea_hub
+  uart_id: uart_gea
+  # Pinned: auto-detect takes whichever of the three boards talks first.
+  dest_address: 0xC0
+
+# Broadcast "retain" so 0x02 and 0x03 keep publishing past five minutes.
+interval:
+  - interval: 60s
+    then:
+      - uart.write:
+          id: uart_gea
+          data: [0xE2, 0xFF, 0x0A, 0xBB, 0xA4, 0x00, 0x01, 0x34, 0xC3, 0xE3]
+
+sensor:
+  - platform: gea
+    gea_id: gea_hub
+    name: "Fridge Temperature"
+    erd: 0x105C
+    decode: int16_be
+    multiplier: 0.01
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Freezer Temperature"
+    erd: 0x105D
+    decode: int16_be
+    multiplier: 0.01
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Drawer Temperature"
+    erd: 0x105E
+    decode: int16_be
+    multiplier: 0.01
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+
+  # Byte 0 is the drawer mode, bytes 2-3 its temperature. Confirmed on the panel.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Drawer Setpoint"
+    erd: 0x1254
+    byte_offset: 2
+    decode: int16_be
+    multiplier: 0.01
+    unit_of_measurement: "°F"
+    device_class: temperature
+    accuracy_decimals: 0
+
+  # GE's own estimate, not a meter.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Energy"
+    erd: 0xD030
+    decode: uint32_be
+    multiplier: 0.001
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 2
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Right Door Openings"
+    erd: 0x127A
+    decode: uint32_be
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:counter
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Left Door Openings"
+    erd: 0x1279
+    decode: uint32_be
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:counter
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Freezer Openings"
+    erd: 0x127C
+    decode: uint32_be
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:counter
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Drawer Openings"
+    erd: 0x128B
+    decode: uint32_be
+    state_class: total_increasing
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    icon: mdi:counter
+
+  # Byte 0 matches the app's filter percentage. Bytes 2-3 look like days left.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Water Filter Life"
+    erd: 0x1237
+    decode: uint8
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    icon: mdi:air-filter
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Water Filter Days Left"
+    erd: 0x1237
+    byte_offset: 2
+    decode: uint16_be
+    unit_of_measurement: d
+    device_class: duration
+    accuracy_decimals: 0
+    icon: mdi:calendar
+
+  - platform: template
+    name: "GEA CRC Errors"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    lambda: return id(gea_hub).get_crc_errors();
+    update_interval: 60s
+
+binary_sensor:
+  - platform: gea
+    gea_id: gea_hub
+    name: "Right Door"
+    erd: 0x120E
+    device_class: door
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Left Door"
+    erd: 0x125C
+    device_class: door
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Freezer Door"
+    erd: 0x120F
+    device_class: door
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Drawer"
+    erd: 0x125D
+    device_class: door
+
+  # The fridge's own alerts. Layout from GE's public list; the ice bin one
+  # matches what SmartHQ shows.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Fridge Too Warm"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x10
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Freezer Too Warm"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x20
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Order Water Filter"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x04
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Replace Water Filter"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x08
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Ice Bin Full"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x40
+    icon: mdi:cube-outline
+
+  # The rest of the alerts this fridge says it supports.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Leak Detected"
+    erd: 0x122E
+    byte_offset: 17
+    bitmask: 0x01
+    device_class: moisture
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Fridge Door Alert"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x01
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Freezer Door Alert"
+    erd: 0x122E
+    byte_offset: 16
+    bitmask: 0x02
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Freezer Opened Alert"
+    erd: 0x122E
+    byte_offset: 17
+    bitmask: 0x10
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Drawer Opened Alert"
+    erd: 0x122E
+    byte_offset: 17
+    bitmask: 0x40
+    device_class: problem
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Presence"
+    erd: 0x1226
+    device_class: occupancy
+    filters:
+      - delayed_off: 30s  # it flickers several times a minute
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Autofill Pitcher Present"
+    erd: 0x1055
+    icon: mdi:cup
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Autofill Pitcher Full"
+    erd: 0x1056
+    icon: mdi:cup-water
+
+  - platform: template
+    name: "GEA Bus"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: return id(gea_hub).is_bus_connected();
+
+text_sensor:
+  - platform: gea
+    gea_id: gea_hub
+    name: "Demand Response"
+    erd: 0xD006
+    decode: uint8
+    icon: mdi:transmission-tower
+    options:
+      0x00: "Normal operation"
+      0x01: "Demand response"
+      0x02: "Temporary load reduction"
+      0x03: "Appliance load reduction"
+      0x04: "Temporary load increase"
+      0x05: "Temperature offset"
+
+  # Start and end hour, one byte each.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Defrost Delay"
+    erd: 0x102A
+    decode: uint16_be
+    icon: mdi:snowflake-melt
+    filters:
+      - lambda: |-
+          int raw = atoi(x.c_str());
+          if (raw == 0) return std::string("Off");
+          auto hour = [](int h) {
+            return std::to_string(h % 12 == 0 ? 12 : h % 12) + (h % 24 < 12 ? " am" : " pm");
+          };
+          return hour(raw >> 8) + " to " + hour(raw & 0xFF);
+
+switch:
+  - platform: gea
+    gea_id: gea_hub
+    name: "Turbo Cool"
+    erd: 0x120D
+    write_erd: 0x120C
+    icon: mdi:snowflake
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Turbo Freeze"
+    erd: 0x121B
+    write_erd: 0x121A
+    icon: mdi:snowflake
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Proximity Light"
+    erd: 0x1225
+    write_erd: 0x1224
+    icon: mdi:motion-sensor
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Door Alarm"
+    erd: 0x1228
+    write_erd: 0x1227
+    icon: mdi:bell
+
+  # 1 is locked, 2 is unlocked.
+  - platform: gea
+    gea_id: gea_hub
+    name: "Control Lock"
+    erd: 0x0004
+    payload_on: 0x01
+    payload_off: 0x02
+    icon: mdi:lock
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Sabbath Mode"
+    erd: 0x0009
+    entity_category: config
+    icon: mdi:candelabra
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Ice Maker"
+    erd: 0x1217
+    write_erd: 0x1216
+    icon: mdi:cube-outline
+
+select:
+  # Sends the mode with the same temperature the fridge
+  # reports for it.
+  - platform: template
+    name: "Drawer Mode"
+    icon: mdi:fridge-bottom
+    update_interval: 2s
+    options: ["Soft Freeze", "Meat", "Beverages", "Snacks", "Wine"]
+    lambda: |-
+      auto *v = id(gea_hub).get_cached_erd(0x1254);
+      if (v == nullptr || v->empty()) return {};
+      switch ((*v)[0]) {
+        case 2: return std::string("Soft Freeze");
+        case 3: return std::string("Meat");
+        case 4: return std::string("Beverages");
+        case 5: return std::string("Snacks");
+        case 6: return std::string("Wine");
+        default: return {};
+      }
+    set_action:
+      - lambda: |-
+          std::string mode = x.c_str();
+          uint8_t id_ = 0;
+          uint16_t temp = 0;  // hundredths of a degree F
+          if (mode == "Soft Freeze") { id_ = 2; temp = 2300; }
+          else if (mode == "Meat") { id_ = 3; temp = 2900; }
+          else if (mode == "Beverages") { id_ = 4; temp = 3300; }
+          else if (mode == "Snacks") { id_ = 5; temp = 3700; }
+          else if (mode == "Wine") { id_ = 6; temp = 4200; }
+          if (id_ == 0) return;
+          id(gea_hub).write_erd(0x1253, {id_, 0x00, (uint8_t) (temp >> 8), (uint8_t) (temp & 0xFF)});
+
+  - platform: gea
+    gea_id: gea_hub
+    name: "Display Units"
+    erd: 0x0007
+    decode: uint8
+    entity_category: config
+    options:
+      0x00: "°F"
+      0x01: "°C"
+
+number:
+  - platform: gea
+    gea_id: gea_hub
+    name: "Interior Light Level"
+    erd: 0x121F
+    write_erd: 0x121E
+    decode: uint8
+    min_value: 0
+    max_value: 100
+    step: 5
+    icon: mdi:brightness-6
+
+  # Limits are the ones the fridge reports.
+  - platform: template
+    name: "Fridge Setpoint"
+    device_class: temperature
+    unit_of_measurement: "°F"
+    mode: box
+    min_value: 34
+    max_value: 42
+    step: 1
+    update_interval: 2s
+    lambda: |-
+      auto *v = id(gea_hub).get_cached_erd(0x1201);
+      if (v == nullptr || v->size() < 3) return {};
+      return (float) (int8_t) (*v)[2];
+    set_action:
+      - lambda: "id(gea_hub).write_erd(0x1200, {(uint8_t) (int8_t) lroundf(x)});"
+
+  - platform: template
+    name: "Freezer Setpoint"
+    device_class: temperature
+    unit_of_measurement: "°F"
+    mode: box
+    min_value: -6
+    max_value: 5
+    step: 1
+    update_interval: 2s
+    lambda: |-
+      auto *v = id(gea_hub).get_cached_erd(0x1204);
+      if (v == nullptr || v->size() < 3) return {};
+      return (float) (int8_t) (*v)[2];
+    set_action:
+      - lambda: "id(gea_hub).write_erd(0x1203, {(uint8_t) (int8_t) lroundf(x)});"
