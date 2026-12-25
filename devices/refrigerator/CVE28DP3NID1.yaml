@@ -31,8 +31,6 @@
 #   0x1253  Drawer request: mode, 00, int16 F x 100. Reads FF007FFF when idle.
 #   0x1254  Drawer: mode, 00, int16 F x 100.
 #           2 Soft Freeze 23, 3 Meat 29, 4 Beverages 33, 5 Snacks 37, 6 Wine 42.
-#           2 and 5 were tested; 3, 4 and 6 come from the preset table at
-#           0x1245-0x124E and the panel's list.
 #   0x102A  Defrost delay: start hour, end hour (060A is 6 am to 10 am), 0000 is
 #           off. Also writable. Shown read-only here.
 #   0x105C  Fridge temperature, int16 F x 100
