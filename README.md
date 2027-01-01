@@ -168,6 +168,7 @@ Complete configurations for known appliances:
 | [`GFD48GSSK0WW.yaml`](devices/dryer/GFD48GSSK0WW.yaml) | GE GFD48GSSK0WW gas dryer | GEA2 bus at 0x24 (not 0xC0), state/phase/cycle/time remaining; read-only by design (full ERD scan documented) |
 | [`GTD72EBPN0DG.yaml`](devices/dryer/GTD72EBPN0DG.yaml) | GE GTD72EBPN0DG electric dryer | GEA2 bus at 0x24, mulcmu laundry UART board (inverted UART), state/phase/cycle/dryness/heat/time remaining; read-only (full ERD scan documented) |
 | [`PTD700RSN4SS.yaml`](devices/oven/PTD700RSN4SS.yaml) | GE Profile PTD700RSN4SS double wall oven | GEA2 bus at 0xC0, both cavities, cook mode + setpoint start/cancel, lights, all nine app settings writable |
+| [`PTD700RSZ1SS.yaml`](devices/oven/PTD700RSZ1SS.yaml) | GE Profile PTD700RSZ1SS double wall oven | GEA3 successor to the PTD700RSN4SS; multi-node bus, control pinned at 0xC0; start/cancel per cavity with probe target and a turn-off cook timer (the 0x5x1C add/subtract request), all settings writable; header documents the available-modes bitmap and why delayed start is not real on this oven |
 
 Got a working config for another appliance? PRs welcome.
 
